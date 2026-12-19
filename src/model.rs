@@ -5,14 +5,14 @@ use burn::{
     nn::{Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig},
     tensor::{
         Bool, Device, Int,
-        activation::{gelu, tanh},
-        module::attention,
+        activation::tanh,
+        module::{attention, linear},
         ops::AttentionModuleOptions,
         s,
     },
 };
 
-use crate::config::BertConfig;
+use crate::{config::BertConfig, kernels};
 
 #[derive(Module, Debug)]
 pub struct BertEmbeddings {
@@ -134,6 +134,7 @@ impl BertSelfAttention {
             value_layer,
             Some(attention_mask),
             None,
+            None,
             AttentionModuleOptions::default(),
         ); // (B, num_attention_heads, seq_len, attention_head_size)
 
@@ -203,8 +204,10 @@ pub struct BertIntermediate {
 
 impl BertIntermediate {
     pub fn forward(&self, hidden_states: Tensor<3>) -> Tensor<3> {
-        let hidden_states = self.dense.forward(hidden_states);
-        gelu(hidden_states)
+        // let hidden_states = self.dense.forward(hidden_states);
+        // gelu(hidden_states)
+        let hidden_states = linear(hidden_states, self.dense.weight.val(), None);
+        kernels::fused_bias_gelu(hidden_states, self.dense.bias.clone().unwrap().val())
     }
 }
 

@@ -194,20 +194,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         )
     })?;
 
-    let device = match args.device.as_str() {
-        "gpu" => {
-            println!("Using GPU...");
-            Device::wgpu(Default::default())
-        }
-        "cpu" => {
-            println!("Using CPU...");
-            Device::flex()
-        }
-        _ => {
-            println!("Defaulting to CPU...");
-            Device::flex()
-        }
-    };
+    let device = Device::flex();
 
     let config: BertConfig = serde_json::from_str(&fs::read_to_string(&args.config)?)?;
     let mut model = BertForSequenceClassificationConfig::new().init(&config, &device);
