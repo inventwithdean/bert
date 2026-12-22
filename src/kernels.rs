@@ -1,6 +1,11 @@
+use std::sync::LazyLock;
+
 use burn::{
     Tensor,
-    backend::{Backend, Dispatch, Flex, backend_extension, tensor::FloatTensor},
+    backend::{
+        Backend, Dispatch, Flex, backend_extension,
+        tensor::{BoolTensor, FloatTensor},
+    },
     tensor::TensorData,
 };
 use macerator::{Scalar, Simd, Vector, with_simd};
@@ -12,6 +17,46 @@ pub trait MyOps: Backend {
         hidden_states: FloatTensor<Self>,
         bias: FloatTensor<Self>,
     ) -> FloatTensor<Self>;
+    fn fused_bias_residual_layer_norm(
+        hidden_states: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        residual: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        epsilon: f64,
+    ) -> FloatTensor<Self>;
+    fn fused_qkv_attention(
+        qkv: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        mask: BoolTensor<Self>,
+        heads: usize,
+    ) -> FloatTensor<Self>;
+}
+
+/// Rows handled by one rayon task in the fused layer norm (test knob, default 1).
+static LN_ROWS_PER_TASK: LazyLock<usize> = LazyLock::new(|| {
+    std::env::var("LN_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+});
+
+/// Pointer to the output buffer that rayon tasks can share.
+///
+/// SAFETY: every task writes the rows of a different batch item, so the
+/// written ranges never overlap.
+struct OutPtr(std::ptr::NonNull<std::mem::MaybeUninit<f32>>);
+unsafe impl Send for OutPtr {}
+unsafe impl Sync for OutPtr {}
+
+impl OutPtr {
+    /// Pointer to the float at `offset`.
+    ///
+    /// SAFETY: the caller must keep the buffer alive and stay inside it.
+    unsafe fn at(&self, offset: usize) -> *mut f32 {
+        // SAFETY: the caller guarantees `offset` is inside the buffer.
+        unsafe { self.0.as_ptr().add(offset).cast() }
+    }
 }
 
 /// Coefficients of the erf polynomial, highest power of v first
@@ -32,6 +77,7 @@ const ERF_COEFFS: [f32; 14] = [
     0.4413344,
 ];
 
+/// SIMD gelu
 #[inline(always)]
 fn gelu<S: Simd>(x: Vector<S, f32>) -> Vector<S, f32> {
     let z = x * 0.70710678f32.splat::<S>();
@@ -45,7 +91,7 @@ fn gelu<S: Simd>(x: Vector<S, f32>) -> Vector<S, f32> {
     x * (erf + 1.0f32.splat::<S>()) * 0.5f32.splat::<S>()
 }
 
-// gelu for plain numbers, used for leftover elements
+/// gelu for plain numbers, used for leftover elements
 fn gelu_scalar(x: f32) -> f32 {
     let z = (x * std::f32::consts::FRAC_1_SQRT_2).clamp(-3.2, 3.2);
     let v = z * z * 0.1953125 - 1.0;
@@ -59,6 +105,7 @@ fn gelu_scalar(x: f32) -> f32 {
 
 #[with_simd]
 fn bias_gelu_row<S: Simd>(row: &[f32], bias: &[f32], out: &mut [f32]) {
+    // AVX2 has 8 lanes (256-bit SIMD)
     let lanes = f32::lanes::<S>();
     let chunks = row
         .chunks_exact(lanes)
@@ -68,9 +115,85 @@ fn bias_gelu_row<S: Simd>(row: &[f32], bias: &[f32], out: &mut [f32]) {
         let x = Vector::<S, f32>::load(r) + Vector::<S, f32>::load(b);
         gelu(x).store(o);
     }
+    // If row had 100 elements, then done would be 4, assuming 8 lanes.
+    // to handle the 4 leftover elements
     let done = row.len() / lanes * lanes;
     for i in done..row.len() {
         out[i] = gelu_scalar(row[i] + bias[i]);
+    }
+}
+
+/// One row of `layer_norm(h + bias + residual) * gamma + beta`.
+/// Same three passes and same operation order as burn's own layer norm,
+/// with `x = h + bias + residual` rebuilt in each pass instead of being
+/// written to memory in between.
+#[with_simd]
+fn bias_residual_ln_row<S: Simd>(
+    h: &[f32],
+    bias: &[f32],
+    residual: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+    epsilon: f32,
+    out: &mut [f32],
+) {
+    #[inline(always)]
+    fn x<S: Simd>(h: &[f32], b: &[f32], r: &[f32]) -> Vector<S, f32> {
+        Vector::<S, f32>::load(h) + Vector::<S, f32>::load(b) + Vector::<S, f32>::load(r)
+    }
+
+    let lanes = f32::lanes::<S>();
+    let done = h.len() / lanes * lanes;
+    let n = h.len() as f32;
+
+    // Pass 1: mean of x
+    let mut acc = 0.0f32.splat::<S>();
+    for i in (0..done).step_by(lanes) {
+        acc += x::<S>(
+            &h[i..i + lanes],
+            &bias[i..i + lanes],
+            &residual[i..i + lanes],
+        );
+    }
+    let mut sum = acc.reduce_add();
+    for i in done..h.len() {
+        sum += h[i] + bias[i] + residual[i];
+    }
+    let mean = sum / n;
+    let mean_v = mean.splat::<S>();
+
+    // Pass 2: variance around the mean
+    let mut acc = 0.0f32.splat::<S>();
+    for i in (0..done).step_by(lanes) {
+        let d = x::<S>(
+            &h[i..i + lanes],
+            &bias[i..i + lanes],
+            &residual[i..i + lanes],
+        ) - mean_v;
+        acc = d.mul_add(d, acc);
+    }
+    let mut sumsq = acc.reduce_add();
+    for i in done..h.len() {
+        let d = h[i] + bias[i] + residual[i] - mean;
+        sumsq += d * d;
+    }
+    let inv_std = 1.0 / (sumsq / n + epsilon).sqrt();
+    let inv_std_v = inv_std.splat::<S>();
+
+    // Pass 3: (x - mean) * inv_std * gamma + beta
+    for i in (0..done).step_by(lanes) {
+        let v = x::<S>(
+            &h[i..i + lanes],
+            &bias[i..i + lanes],
+            &residual[i..i + lanes],
+        );
+        let scale = inv_std_v * Vector::<S, f32>::load(&gamma[i..i + lanes]);
+        let normed = (v - mean_v) * scale;
+        (normed + Vector::<S, f32>::load(&beta[i..i + lanes])).store(&mut out[i..i + lanes]);
+    }
+    for i in done..h.len() {
+        let v = h[i] + bias[i] + residual[i];
+        out[i] = (v - mean) * inv_std * gamma[i] + beta[i];
     }
 }
 
@@ -79,6 +202,7 @@ impl MyOps for Flex {
         hidden_states: FloatTensor<Self>,
         bias: FloatTensor<Self>,
     ) -> FloatTensor<Self> {
+        // hidden states are result of matmul without bias added. We add bias, and compute gelu.
         // hidden_states: (batch_size, seq_len, intermediate_size)
         // bias: (intermediate_size)
         let hidden_states = hidden_states.to_contiguous();
@@ -92,22 +216,169 @@ impl MyOps for Flex {
             .expect("double: expected an f32 tensor");
 
         assert_eq!(bias.len(), intermediate_size);
+        // Avoid RAM write of 0s
         let mut out: Vec<f32> = Vec::with_capacity(hidden_states.len());
         let dst = out.spare_capacity_mut();
 
+        // Cores handle batch_size * seq_len rows each of intermediate size
         hidden_states
             .par_chunks(intermediate_size)
             .zip(dst.par_chunks_mut(intermediate_size))
             .for_each(|(row, o)| {
+                // Get view, unsafe because compiler is trusting that we write before read, which we do.
                 let o = unsafe {
                     std::slice::from_raw_parts_mut(o.as_mut_ptr().cast::<f32>(), o.len())
                 };
                 bias_gelu_row(row, bias, o);
             });
+        // Set length as we wrote all the results in out
         unsafe {
             out.set_len(hidden_states.len());
         }
         let data = TensorData::new(out, [batch_size, seq_len, intermediate_size]);
+        FloatTensor::<Flex>::from_data(data)
+    }
+
+    fn fused_bias_residual_layer_norm(
+        hidden_states: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        residual: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        epsilon: f64,
+    ) -> FloatTensor<Self> {
+        // hidden_states: (batch_size, seq_len, hidden_size), matmul output without bias
+        // residual: (batch_size, seq_len, hidden_size)
+        // bias, gamma, beta: (hidden_size)
+        let hidden_states = hidden_states.to_contiguous();
+        let [batch_size, seq_len, hidden_size] = hidden_states.layout().shape().dims();
+        let h = hidden_states
+            .as_slice::<f32>()
+            .expect("fused layer norm: expected an f32 tensor");
+        let residual = residual.to_contiguous();
+        let r = residual
+            .as_slice::<f32>()
+            .expect("fused layer norm: expected an f32 tensor");
+        let bias = bias.to_contiguous();
+        let bias = bias
+            .as_slice::<f32>()
+            .expect("fused layer norm: expected an f32 tensor");
+        let gamma = gamma.to_contiguous();
+        let gamma = gamma
+            .as_slice::<f32>()
+            .expect("fused layer norm: expected an f32 tensor");
+        let beta = beta.to_contiguous();
+        let beta = beta
+            .as_slice::<f32>()
+            .expect("fused layer norm: expected an f32 tensor");
+
+        assert_eq!(bias.len(), hidden_size);
+        assert_eq!(gamma.len(), hidden_size);
+        assert_eq!(beta.len(), hidden_size);
+        assert_eq!(r.len(), h.len());
+
+        let mut out: Vec<f32> = Vec::with_capacity(h.len());
+        let dst = &mut out.spare_capacity_mut()[..h.len()];
+        let task = *LN_ROWS_PER_TASK * hidden_size;
+
+        h.par_chunks(task)
+            .zip(r.par_chunks(task))
+            .zip(dst.par_chunks_mut(task))
+            .for_each(|((h, r), o)| {
+                let o = unsafe {
+                    std::slice::from_raw_parts_mut(o.as_mut_ptr().cast::<f32>(), o.len())
+                };
+                for ((h, r), o) in h
+                    .chunks(hidden_size)
+                    .zip(r.chunks(hidden_size))
+                    .zip(o.chunks_mut(hidden_size))
+                {
+                    bias_residual_ln_row(h, bias, r, gamma, beta, epsilon as f32, o);
+                }
+            });
+        unsafe {
+            out.set_len(h.len());
+        }
+        let data = TensorData::new(out, [batch_size, seq_len, hidden_size]);
+        FloatTensor::<Flex>::from_data(data)
+    }
+
+    fn fused_qkv_attention(
+        qkv: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        mask: BoolTensor<Self>,
+        heads: usize,
+    ) -> FloatTensor<Self> {
+        // qkv: (batch_size, seq_len, 3 * hidden_size), one matmul output without bias.
+        //      Each token row holds its query, then its key, then its value.
+        // bias: (3 * hidden_size)
+        // mask: (batch_size, 1, 1, seq_len), true where the token is padding
+        let qkv = qkv.to_contiguous();
+        let [batch_size, seq_len, three_hidden] = qkv.layout().shape().dims();
+        let hidden_size = three_hidden / 3;
+        let head_dim = hidden_size / heads;
+        let qkv = qkv
+            .as_slice::<f32>()
+            .expect("fused attention: expected an f32 tensor");
+        let bias = bias.to_contiguous();
+        let bias = bias
+            .as_slice::<f32>()
+            .expect("fused attention: expected an f32 tensor");
+        let mask = mask.to_contiguous();
+        let [mask_batch, a, b, mask_len] = mask.layout().shape().dims();
+        assert_eq!((mask_batch, a, b, mask_len), (batch_size, 1, 1, seq_len));
+        let mask = mask.bytes();
+        assert_eq!(mask.len(), batch_size * seq_len);
+        // 1.0 for real tokens, 0.0 for padding and for the padding of each row to `stride`
+        let stride = seq_len.div_ceil(PAD) * PAD;
+        let mut keep = vec![0.0f32; batch_size * stride];
+        for (row, tokens) in keep.chunks_mut(stride).zip(mask.chunks(seq_len)) {
+            for (k, &byte) in row.iter_mut().zip(tokens) {
+                *k = if byte == 0 { 1.0 } else { 0.0 };
+            }
+        }
+
+        assert_eq!(bias.len(), three_hidden);
+
+        let out_len = qkv.len() / 3;
+        let mut out: Vec<f32> = Vec::with_capacity(out_len);
+        let dst = OutPtr(
+            std::ptr::NonNull::new(out.spare_capacity_mut().as_mut_ptr())
+                .expect("fused attention: empty output"),
+        );
+        let out_rows = seq_len * hidden_size;
+        let scale = (1.0 / (head_dim as f64).sqrt()) as f32;
+
+        // One task per (batch item, head), the scratch buffers are reused by each thread
+        (0..batch_size * heads)
+            .into_par_iter()
+            .for_each_init(Scratch::new, |scratch, index| {
+                let batch = index / heads;
+                let head = index % heads;
+                scratch.resize(seq_len, stride, head_dim);
+                let Scratch { k, v, scores } = scratch;
+                let item =
+                    &qkv[batch * seq_len * three_hidden..(batch + 1) * seq_len * three_hidden];
+                let o =
+                    unsafe { std::slice::from_raw_parts_mut(dst.at(batch * out_rows), out_rows) };
+                attention_head(
+                    item,
+                    k,
+                    v,
+                    bias,
+                    &keep[batch * stride..(batch + 1) * stride],
+                    hidden_size,
+                    head_dim,
+                    head,
+                    scale,
+                    scores,
+                    o,
+                );
+            });
+        unsafe {
+            out.set_len(out_len);
+        }
+        let data = TensorData::new(out, [batch_size, seq_len, hidden_size]);
         FloatTensor::<Flex>::from_data(data)
     }
 }
@@ -117,4 +388,321 @@ pub fn fused_bias_gelu(hidden_states: Tensor<3>, bias: Tensor<1>) -> Tensor<3> {
         hidden_states.into_dispatch(),
         bias.into_dispatch(),
     ))
+}
+
+pub fn fused_bias_residual_layer_norm(
+    hidden_states: Tensor<3>,
+    bias: Tensor<1>,
+    residual: Tensor<3>,
+    gamma: Tensor<1>,
+    beta: Tensor<1>,
+    epsilon: f64,
+) -> Tensor<3> {
+    Tensor::<3>::from_dispatch(<Dispatch as MyOps>::fused_bias_residual_layer_norm(
+        hidden_states.into_dispatch(),
+        bias.into_dispatch(),
+        residual.into_dispatch(),
+        gamma.into_dispatch(),
+        beta.into_dispatch(),
+        epsilon,
+    ))
+}
+
+pub fn fused_qkv_attention(
+    qkv: Tensor<3>,
+    bias: Tensor<1>,
+    mask: Tensor<4, burn::tensor::Bool>,
+    heads: usize,
+) -> Tensor<3> {
+    Tensor::<3>::from_dispatch(<Dispatch as MyOps>::fused_qkv_attention(
+        qkv.into_dispatch(),
+        bias.into_dispatch(),
+        mask.into_dispatch(),
+        heads,
+    ))
+}
+
+/// `e^x` for a vector, with the same method as burn's own vectorised exp
+/// (burn-flex, `src/simd/portable.rs`): split `x` into a whole number `n` of
+/// `ln 2`s and a small remainder `r`, take a short polynomial for `e^r`,
+/// and multiply by `2^n` built from the exponent bits.
+#[inline(always)]
+fn exp_vec<S: Simd>(x: Vector<S, f32>) -> Vector<S, f32> {
+    // Clamped at -87: exp(-87) is the smallest normal f32. Lower inputs would
+    // produce denormals, which the CPU handles very slowly, and their weights
+    // are far too small to change a normalised result.
+    let x = x.max((-87.0f32).splat::<S>()).min(89.0f32.splat::<S>());
+    let n = (x * std::f32::consts::LOG2_E.splat::<S>()).round_to_int_unchecked();
+    let nf = n.to_float();
+    // ln 2 in two parts, so that `nf * high` is exact
+    let r = x - nf * 0.693_359_4f32.splat::<S>() - nf * (-2.121_944_4e-4f32).splat::<S>();
+
+    let mut p = 1.987_569_1e-4f32.splat::<S>();
+    p = p.mul_add(r, 1.398_199_9e-3f32.splat::<S>());
+    p = p.mul_add(r, 8.333_452e-3f32.splat::<S>());
+    p = p.mul_add(r, 4.166_579_6e-2f32.splat::<S>());
+    p = p.mul_add(r, 1.666_666_6e-1f32.splat::<S>());
+    p = p.mul_add(r, 0.5f32.splat::<S>());
+    let y = p.mul_add(r * r, r) + 1.0f32.splat::<S>();
+
+    // 2^n, as two factors so that neither exponent field can overflow
+    let n1 = n >> 1;
+    let n2 = n - n1;
+    let bias = 127i32.splat::<S>();
+    let s1 = ((n1 + bias) << 23).reinterpret::<f32>();
+    let s2 = ((n2 + bias) << 23).reinterpret::<f32>();
+    y * s1 * s2
+}
+
+/// Per-thread scratch space for the attention kernel.
+///
+/// The kernel handles `ROWS` query rows at a time, so that several
+/// independent multiply-adds are in flight on every clock.
+const ROWS: usize = 4;
+
+/// Rows of `scores` and `keep` are padded to a multiple of this, so the
+/// softmax only ever works on whole vectors. The padding holds `-inf` scores
+/// and a `keep` of 0, which contribute nothing.
+const PAD: usize = 16;
+
+struct Scratch {
+    /// Keys of one head with the bias added: `[seq_len, head_dim]`
+    k: Vec<f32>,
+    /// Values of one head with the bias added: `[seq_len, head_dim]`
+    v: Vec<f32>,
+    /// Attention weights of `ROWS` rows: `[ROWS, stride]`
+    scores: Vec<f32>,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            k: Vec::new(),
+            v: Vec::new(),
+            scores: Vec::new(),
+        }
+    }
+
+    /// Sizes the buffers for `seq_len` tokens; `stride` is `seq_len` rounded up to `PAD`.
+    fn resize(&mut self, seq_len: usize, stride: usize, head_dim: usize) {
+        self.k.resize(seq_len * head_dim, 0.0);
+        self.v.resize(seq_len * head_dim, 0.0);
+        self.scores.resize(ROWS * stride, 0.0);
+        for row in self.scores.chunks_mut(stride) {
+            row[seq_len..].fill(f32::NEG_INFINITY);
+        }
+    }
+}
+
+/// Attention for one head of one batch item, reading q, k and v straight
+/// from the fused matmul output.
+///
+/// `qkv` is one batch item, laid out as `[seq_len, 3 * hidden_size]`: token
+/// `t` keeps its query at `t * 3 * hidden_size + head * head_dim`, its key
+/// `hidden_size` later and its value `2 * hidden_size` later. `keep` says
+/// which tokens are real (1.0) or padding (0.0), padded to `stride`.
+/// `k`, `v` and `scores` are scratch buffers. `out` is one batch item,
+/// `[seq_len, hidden_size]`.
+#[allow(clippy::too_many_arguments)]
+#[with_simd]
+fn attention_head<S: Simd>(
+    qkv: &[f32],
+    k: &mut [f32],
+    v: &mut [f32],
+    bias: &[f32],
+    keep: &[f32],
+    hidden_size: usize,
+    head_dim: usize,
+    head: usize,
+    scale: f32,
+    scores: &mut [f32],
+    out: &mut [f32],
+) {
+    let lanes = f32::lanes::<S>();
+    let per_vec = head_dim / lanes;
+    let row = 3 * hidden_size;
+    let seq_len = k.len() / head_dim;
+    let stride = keep.len();
+    let q_off = head * head_dim;
+    let k_off = hidden_size + q_off;
+    let v_off = 2 * hidden_size + q_off;
+
+    // Keys and values of this head with the bias added, once per head
+    for (t, (kr, vr)) in k
+        .chunks_exact_mut(head_dim)
+        .zip(v.chunks_exact_mut(head_dim))
+        .enumerate()
+    {
+        let t_row = &qkv[t * row..];
+        for i in 0..per_vec {
+            let d = i * lanes;
+            (Vector::<S, f32>::load(&t_row[k_off + d..])
+                + Vector::<S, f32>::load(&bias[k_off + d..]))
+            .store(&mut kr[d..]);
+            (Vector::<S, f32>::load(&t_row[v_off + d..])
+                + Vector::<S, f32>::load(&bias[v_off + d..]))
+            .store(&mut vr[d..]);
+        }
+    }
+
+    let mut s = 0;
+    while s < seq_len {
+        let rows = if s + ROWS <= seq_len { ROWS } else { 1 };
+        let qkv_rows = &qkv[s * row..];
+        let out_rows = &mut out[s * hidden_size..(s + rows) * hidden_size];
+        let scores = &mut scores[..rows * stride];
+
+        // The queries are held in registers, which needs the width of a head
+        // at compile time. A head is 2, 4, 8 or 16 vectors wide on the usual
+        // SIMD widths, and 32 without SIMD.
+        macro_rules! block {
+            ($r:expr, $nv:literal) => {
+                attention_rows::<S, $r, $nv>(
+                    qkv_rows,
+                    k,
+                    v,
+                    bias,
+                    keep,
+                    hidden_size,
+                    head_dim,
+                    head,
+                    scale,
+                    scores,
+                    out_rows,
+                )
+            };
+        }
+        if rows == ROWS {
+            match per_vec {
+                2 => block!(ROWS, 2),
+                4 => block!(ROWS, 4),
+                8 => block!(ROWS, 8),
+                16 => block!(ROWS, 16),
+                32 => block!(ROWS, 32),
+                n => panic!(
+                    "fused attention: a head of {head_dim} numbers is {n} vectors wide here, which is not supported"
+                ),
+            }
+        } else {
+            match per_vec {
+                2 => block!(1, 2),
+                4 => block!(1, 4),
+                8 => block!(1, 8),
+                16 => block!(1, 16),
+                32 => block!(1, 32),
+                n => panic!(
+                    "fused attention: a head of {head_dim} numbers is {n} vectors wide here, which is not supported"
+                ),
+            }
+        }
+        s += rows;
+    }
+}
+
+/// Replaces one padded row of scores with `exp(score - max)` for the real
+/// tokens and 0 everywhere else. Returns `1 / sum`.
+#[inline(always)]
+fn softmax_row<S: Simd>(scores: &mut [f32], keep: &[f32]) -> f32 {
+    let lanes = f32::lanes::<S>();
+    let mut max = f32::NEG_INFINITY;
+    for c in (0..scores.len()).step_by(lanes) {
+        max = max.max(Vector::<S, f32>::load(&scores[c..]).reduce_max());
+    }
+    // A row with no real token would give NaN; give it zeros instead.
+    if max == f32::NEG_INFINITY {
+        scores.fill(0.0);
+        return 1.0;
+    }
+
+    let max_v = max.splat::<S>();
+    let mut acc = 0.0f32.splat::<S>();
+    for c in (0..scores.len()).step_by(lanes) {
+        let e = exp_vec(Vector::<S, f32>::load(&scores[c..]) - max_v)
+            * Vector::<S, f32>::load(&keep[c..]);
+        acc += e;
+        e.store(&mut scores[c..]);
+    }
+    1.0 / acc.reduce_add()
+}
+
+/// Attention for `R` consecutive query rows of one head.
+///
+/// `qkv` starts at the first of the rows and `out` holds the matching `R`
+/// output rows. `k` and `v` are this head's keys and values with the bias
+/// added, `NV` vectors wide. `scores` (`[R, stride]`, padding set to `-inf`)
+/// is scratch. The queries are loaded once and stay in registers.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn attention_rows<S: Simd, const R: usize, const NV: usize>(
+    qkv: &[f32],
+    k: &[f32],
+    v: &[f32],
+    bias: &[f32],
+    keep: &[f32],
+    hidden_size: usize,
+    head_dim: usize,
+    head: usize,
+    scale: f32,
+    scores: &mut [f32],
+    out: &mut [f32],
+) {
+    let lanes = f32::lanes::<S>();
+    let row = 3 * hidden_size;
+    let stride = keep.len();
+    let q_off = head * head_dim;
+
+    // Queries of these rows with the bias added
+    let q: [[Vector<S, f32>; NV]; R] = std::array::from_fn(|r| {
+        let s_row = &qkv[r * row..];
+        std::array::from_fn(|i| {
+            let d = i * lanes;
+            Vector::<S, f32>::load(&s_row[q_off + d..]) + Vector::<S, f32>::load(&bias[q_off + d..])
+        })
+    });
+
+    // scores[r, t] = q_r . k_t * scale, or -inf for padding
+    for (t, k_row) in k.chunks_exact(head_dim).enumerate() {
+        let mut acc = std::array::from_fn::<Vector<S, f32>, R, _>(|_| 0.0f32.splat::<S>());
+        for (kv, i) in k_row.chunks_exact(lanes).zip(0..NV) {
+            let kv = Vector::<S, f32>::load(kv);
+            for r in 0..R {
+                acc[r] = q[r][i].mul_add(kv, acc[r]);
+            }
+        }
+        for r in 0..R {
+            scores[r * stride + t] = if keep[t] == 0.0 {
+                f32::NEG_INFINITY
+            } else {
+                acc[r].reduce_add() * scale
+            };
+        }
+    }
+
+    // The padding at the end of each row must stay out of the softmax, even
+    // after an earlier block left values there.
+    let seq_len = k.len() / head_dim;
+    for r in 0..R {
+        scores[r * stride + seq_len..(r + 1) * stride].fill(f32::NEG_INFINITY);
+    }
+
+    // softmax of each row
+    let mut inv_sum = [0.0f32; R];
+    for r in 0..R {
+        inv_sum[r] = softmax_row::<S>(&mut scores[r * stride..(r + 1) * stride], keep);
+    }
+
+    // out[r, head] = (sum over t of scores[r, t] * v_t) / sum
+    for i in 0..NV {
+        let d = i * lanes;
+        let mut acc = std::array::from_fn::<Vector<S, f32>, R, _>(|_| 0.0f32.splat::<S>());
+        for (t, v_row) in v.chunks_exact(head_dim).enumerate() {
+            let vv = Vector::<S, f32>::load(&v_row[d..]);
+            for r in 0..R {
+                acc[r] = scores[r * stride + t].splat::<S>().mul_add(vv, acc[r]);
+            }
+        }
+        for r in 0..R {
+            (acc[r] * inv_sum[r].splat::<S>()).store(&mut out[r * hidden_size + q_off + d..]);
+        }
+    }
 }

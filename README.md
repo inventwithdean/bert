@@ -1,13 +1,16 @@
 # Oxidizing reranking
 
-**BERT cross-encoder inference in pure Rust. Supports both CPU and GPU.**
+**BERT cross-encoder inference in pure Rust with custom SIMD kernels**
 
-Runs on cpu via burn's flex or on GPU via the wgpu backend.
+#### Runs on cpu via burn's flex backend
+#### Custom SIMD via macerator and multicore processing via rayon
 
-| Latency per request | Latency per document |
-|--|--|
-| ![](./images/latency_per_request.png) |  ![](./images/latency_per_document.png) |
+Here is the comparison of request latencies between this repo and `fastembed (0.10.0)`.
 
+![](./images/latency_per_request_comparison.png)
+**Check [fastembed_bench.py](./python/fastembed_bench.py)**
+
+**CPU used: `i5-12400F`**
 ## Setup
 
 The model expects weights in a `weights/` directory at the project root. Download from here: [cross-encoder/ms-marco-MiniLM-L6-v2](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/tree/main)
@@ -23,7 +26,7 @@ You need the following files from your desired cross-encoder model:
 Run the standard binary to perform a sanity check. It evaluates a hardcoded query against two sample documents to verify output logits.
 
 ```
-cargo run --release
+cargo run --release --bin bert
 ```
 
 ## Benchmarking
@@ -31,14 +34,12 @@ cargo run --release
 The project includes a benchmarking suite (`bench.rs`) to evaluate throughput, per-request latency, and per-document latency. It implements length-sorting within batches to minimize padding waste.
 
 ```
-cargo run --release --bin bench -- --batch 32 --device cpu
+cargo run --release --bin bench -- --batch 16
 ```
 
 ### Benchmark Arguments
 
 * `--batch`: Batch size for length-sorted inference (default: 16).
-
-* `--device`: Device to use for inference (default: gpu). Use `cpu` or `gpu`.
 
 * `--warmup`: Number of warmup entries to process before timing (default: 20).
 

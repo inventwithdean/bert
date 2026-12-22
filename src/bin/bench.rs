@@ -61,7 +61,6 @@ struct Diag {
 
 struct Args {
     data: String,
-    device: String,
     weights: String,
     tokenizer: String,
     config: String,
@@ -73,7 +72,6 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         data: "data/data.jsonl.gz".into(),
-        device: "gpu".into(),
         weights: "weights/model.safetensors".into(),
         tokenizer: "weights/tokenizer.json".into(),
         config: "weights/config.json".into(),
@@ -93,7 +91,6 @@ fn parse_args() -> Result<Args, String> {
         let number = |v: String| v.parse::<usize>().map_err(|e| e.to_string());
         match raw[i].as_str() {
             "--data" => args.data = value(&mut i)?,
-            "--device" => args.device = value(&mut i)?,
             "--weights" => args.weights = value(&mut i)?,
             "--tokenizer" => args.tokenizer = value(&mut i)?,
             "--config" => args.config = value(&mut i)?,

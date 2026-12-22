@@ -1,15 +1,11 @@
+use std::sync::OnceLock;
+
 use burn::{
     Tensor,
     config::Config,
     module::Module,
     nn::{Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig},
-    tensor::{
-        Bool, Device, Int,
-        activation::tanh,
-        module::{attention, linear},
-        ops::AttentionModuleOptions,
-        s,
-    },
+    tensor::{Bool, Device, Int, activation::tanh, module::linear, s},
 };
 
 use crate::{config::BertConfig, kernels};
@@ -64,6 +60,8 @@ impl BertEmbeddingsConfig {
     }
 }
 
+const LAYERNORM_EPS: f64 = 1e-12;
+
 #[derive(Module, Debug)]
 pub struct BertSelfOutput {
     dense: Linear,
@@ -72,8 +70,15 @@ pub struct BertSelfOutput {
 
 impl BertSelfOutput {
     pub fn forward(&self, hidden_states: Tensor<3>, input_tensor: Tensor<3>) -> Tensor<3> {
-        let hidden_states = self.dense.forward(hidden_states);
-        self.layer_norm.forward(hidden_states + input_tensor)
+        let hidden_states = linear(hidden_states, self.dense.weight.val(), None);
+        kernels::fused_bias_residual_layer_norm(
+            hidden_states,
+            self.dense.bias.clone().unwrap().val(),
+            input_tensor,
+            self.layer_norm.gamma.val(),
+            self.layer_norm.beta.clone().unwrap().val(),
+            LAYERNORM_EPS,
+        )
     }
 }
 
@@ -97,53 +102,84 @@ pub struct BertSelfAttention {
     value: Linear,
     num_attention_heads: usize,
     attention_head_size: usize,
+    #[module(skip)]
+    fused: OnceLock<(Tensor<2>, Tensor<1>)>,
 }
 
 impl BertSelfAttention {
     pub fn forward(&self, hidden_states: Tensor<3>, attention_mask: Tensor<4, Bool>) -> Tensor<3> {
-        let [batch_size, seq_len, _hidden_size] = hidden_states.dims();
-        let hidden_shape = [
-            batch_size,
-            seq_len,
+        // let [batch_size, seq_len, _hidden_size] = hidden_states.dims();
+        // let hidden_shape = [
+        //     batch_size,
+        //     seq_len,
+        //     self.num_attention_heads,
+        //     self.attention_head_size,
+        // ];
+
+        let (weight, bias) = self.fused.get_or_init(|| {
+            (
+                Tensor::cat(
+                    vec![
+                        self.query.weight.val(),
+                        self.key.weight.val(),
+                        self.value.weight.val(),
+                    ],
+                    1,
+                ),
+                Tensor::cat(
+                    vec![
+                        self.query.bias.clone().unwrap().val(),
+                        self.key.bias.clone().unwrap().val(),
+                        self.value.bias.clone().unwrap().val(),
+                    ],
+                    0,
+                ),
+            )
+        });
+        let qkv = linear(hidden_states, weight.clone(), None);
+        let output = kernels::fused_qkv_attention(
+            qkv,
+            bias.clone(),
+            attention_mask,
             self.num_attention_heads,
-            self.attention_head_size,
-        ];
+        );
+        output
         // -> (B, seq_len, all_head_size)
         // -> (B, seq_len, num_attention_heads, attention_head_size)
         // -> (B, num_attention_heads, seq_len, attention_head_size)
 
-        let query_layer = self
-            .query
-            .forward(hidden_states.clone())
-            .reshape(hidden_shape)
-            .swap_dims(1, 2);
-        let key_layer = self
-            .key
-            .forward(hidden_states.clone())
-            .reshape(hidden_shape)
-            .swap_dims(1, 2);
-        let value_layer = self
-            .value
-            .forward(hidden_states)
-            .reshape(hidden_shape)
-            .swap_dims(1, 2);
+        // let query_layer = self
+        //     .query
+        //     .forward(hidden_states.clone())
+        //     .reshape(hidden_shape)
+        //     .swap_dims(1, 2);
+        // let key_layer = self
+        //     .key
+        //     .forward(hidden_states.clone())
+        //     .reshape(hidden_shape)
+        //     .swap_dims(1, 2);
+        // let value_layer = self
+        //     .value
+        //     .forward(hidden_states)
+        //     .reshape(hidden_shape)
+        //     .swap_dims(1, 2);
 
-        let output = attention(
-            query_layer,
-            key_layer,
-            value_layer,
-            Some(attention_mask),
-            None,
-            None,
-            AttentionModuleOptions::default(),
-        ); // (B, num_attention_heads, seq_len, attention_head_size)
+        // let output = attention(
+        //     query_layer,
+        //     key_layer,
+        //     value_layer,
+        //     Some(attention_mask),
+        //     None,
+        //     None,
+        //     AttentionModuleOptions::default(),
+        // ); // (B, num_attention_heads, seq_len, attention_head_size)
 
-        let output = output.swap_dims(1, 2); // (B, seq_len, num_attention_heads, attention_head_size)
-        output.reshape([
-            batch_size,
-            seq_len,
-            self.num_attention_heads * self.attention_head_size,
-        ])
+        // let output = output.swap_dims(1, 2); // (B, seq_len, num_attention_heads, attention_head_size)
+        // output.reshape([
+        //     batch_size,
+        //     seq_len,
+        //     self.num_attention_heads * self.attention_head_size,
+        // ])
     }
 }
 
@@ -164,6 +200,7 @@ impl BertSelfAttentionConfig {
             value,
             num_attention_heads,
             attention_head_size,
+            fused: OnceLock::new(),
         }
     }
 }
@@ -230,8 +267,15 @@ pub struct BertOutput {
 
 impl BertOutput {
     pub fn forward(&self, hidden_states: Tensor<3>, input_tensor: Tensor<3>) -> Tensor<3> {
-        let hidden_states = self.dense.forward(hidden_states);
-        self.layer_norm.forward(hidden_states + input_tensor)
+        let hidden_states = linear(hidden_states, self.dense.weight.val(), None);
+        kernels::fused_bias_residual_layer_norm(
+            hidden_states,
+            self.dense.bias.clone().unwrap().val(),
+            input_tensor,
+            self.layer_norm.gamma.val(),
+            self.layer_norm.beta.clone().unwrap().val(),
+            LAYERNORM_EPS,
+        )
     }
 }
 
