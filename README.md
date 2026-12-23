@@ -6,7 +6,7 @@
 #### Custom SIMD via macerator and multicore processing via rayon
 
 Here is the comparison of request latencies between this repo and `fastembed (0.10.0)`
-- CPU: `i5-12400F` which has AVX2 support.
+- CPU: `i5-12400F` which has 6 cores and AVX2 support.
 - Both use the same model in full precision at batch size of 16.
 - Every request is around 30 query-doc pairs.
 
