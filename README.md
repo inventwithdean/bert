@@ -13,7 +13,7 @@ Here is the comparison of request latencies between this repo and `fastembed (0.
 ![](./images/latency_per_request_comparison.png)
 
 
-| Percentile | `fastembed` (ms) | `Ours` (ms) | Lower Latency (Reduction) | Faster (Speedup) |
+| Percentile | `fastembed` (ms) | `Ours` (ms) | Latency Reduction | Speedup |
 | :--- | :--- | :--- | :--- | :--- |
 | **p50** | 46.2 | 44.0 | **4.76%** | **5.00%** |
 | **p90** | 63.7 | 57.0 | **10.52%** | **11.75%** |
