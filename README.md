@@ -5,12 +5,24 @@
 #### Runs on cpu via burn's flex backend
 #### Custom SIMD via macerator and multicore processing via rayon
 
-Here is the comparison of request latencies between this repo and `fastembed (0.10.0)`.
-Every request is around 30 query-doc pairs.
-![](./images/latency_per_request_comparison.png)
-**Check [fastembed_bench.py](./python/fastembed_bench.py)**
+Here is the comparison of request latencies between this repo and `fastembed (0.10.0)`
+- CPU: `i5-12400F` which has AVX2 support.
+- Both use the same model in full precision at batch size of 16.
+- Every request is around 30 query-doc pairs.
 
-**CPU used: `i5-12400F`**
+![](./images/latency_per_request_comparison.png)
+
+
+| Percentile | `fastembed` (ms) | `Ours` (ms) | Lower Latency (Reduction) | Faster (Speedup) |
+| :--- | :--- | :--- | :--- | :--- |
+| **p50** | 46.2 | 44.0 | **4.76%** | **5.00%** |
+| **p90** | 63.7 | 57.0 | **10.52%** | **11.75%** |
+| **p99** | 84.0 | 76.3 | **9.17%** | **10.09%** |
+
+
+**Check [fastembed_bench.py](./python/fastembed_bench.py) and [bench.rs](./src/bin/bench.rs)**
+
+
 ## Setup
 
 The model expects weights in a `weights/` directory at the project root. Download from here: [cross-encoder/ms-marco-MiniLM-L6-v2](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/tree/main)

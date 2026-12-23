@@ -4,8 +4,8 @@ Same protocol as the Rust bench: one request scores a query against every
 document of its entry (positive + negative). The first `--warmup` entries run
 first and are not timed, then `--limit` entries are timed.
 
-Example:
-  python fastembed_bench.py --data data/data.jsonl.gz --limit 100 --batch-size 64
+What we used (full dataset):
+  python fastembed_bench.py --data data/data.jsonl.gz --limit 3978 --batch-size 16
 """
 
 import argparse

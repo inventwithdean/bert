@@ -129,7 +129,7 @@ fn bias_gelu_row<S: Simd>(row: &[f32], bias: &[f32], out: &mut [f32]) {
 /// written to memory in between.
 #[with_simd]
 fn bias_residual_ln_row<S: Simd>(
-    h: &[f32],
+    hidden_states: &[f32],
     bias: &[f32],
     residual: &[f32],
     gamma: &[f32],
@@ -143,21 +143,21 @@ fn bias_residual_ln_row<S: Simd>(
     }
 
     let lanes = f32::lanes::<S>();
-    let done = h.len() / lanes * lanes;
-    let n = h.len() as f32;
+    let done = hidden_states.len() / lanes * lanes;
+    let n = hidden_states.len() as f32;
 
     // Pass 1: mean of x
     let mut acc = 0.0f32.splat::<S>();
     for i in (0..done).step_by(lanes) {
         acc += x::<S>(
-            &h[i..i + lanes],
+            &hidden_states[i..i + lanes],
             &bias[i..i + lanes],
             &residual[i..i + lanes],
         );
     }
     let mut sum = acc.reduce_add();
-    for i in done..h.len() {
-        sum += h[i] + bias[i] + residual[i];
+    for i in done..hidden_states.len() {
+        sum += hidden_states[i] + bias[i] + residual[i];
     }
     let mean = sum / n;
     let mean_v = mean.splat::<S>();
@@ -166,15 +166,15 @@ fn bias_residual_ln_row<S: Simd>(
     let mut acc = 0.0f32.splat::<S>();
     for i in (0..done).step_by(lanes) {
         let d = x::<S>(
-            &h[i..i + lanes],
+            &hidden_states[i..i + lanes],
             &bias[i..i + lanes],
             &residual[i..i + lanes],
         ) - mean_v;
         acc = d.mul_add(d, acc);
     }
     let mut sumsq = acc.reduce_add();
-    for i in done..h.len() {
-        let d = h[i] + bias[i] + residual[i] - mean;
+    for i in done..hidden_states.len() {
+        let d = hidden_states[i] + bias[i] + residual[i] - mean;
         sumsq += d * d;
     }
     let inv_std = 1.0 / (sumsq / n + epsilon).sqrt();
@@ -183,7 +183,7 @@ fn bias_residual_ln_row<S: Simd>(
     // Pass 3: (x - mean) * inv_std * gamma + beta
     for i in (0..done).step_by(lanes) {
         let v = x::<S>(
-            &h[i..i + lanes],
+            &hidden_states[i..i + lanes],
             &bias[i..i + lanes],
             &residual[i..i + lanes],
         );
@@ -191,8 +191,8 @@ fn bias_residual_ln_row<S: Simd>(
         let normed = (v - mean_v) * scale;
         (normed + Vector::<S, f32>::load(&beta[i..i + lanes])).store(&mut out[i..i + lanes]);
     }
-    for i in done..h.len() {
-        let v = h[i] + bias[i] + residual[i];
+    for i in done..hidden_states.len() {
+        let v = hidden_states[i] + bias[i] + residual[i];
         out[i] = (v - mean) * inv_std * gamma[i] + beta[i];
     }
 }
@@ -252,11 +252,11 @@ impl MyOps for Flex {
         // bias, gamma, beta: (hidden_size)
         let hidden_states = hidden_states.to_contiguous();
         let [batch_size, seq_len, hidden_size] = hidden_states.layout().shape().dims();
-        let h = hidden_states
+        let hidden_states = hidden_states
             .as_slice::<f32>()
             .expect("fused layer norm: expected an f32 tensor");
         let residual = residual.to_contiguous();
-        let r = residual
+        let residual = residual
             .as_slice::<f32>()
             .expect("fused layer norm: expected an f32 tensor");
         let bias = bias.to_contiguous();
@@ -275,14 +275,15 @@ impl MyOps for Flex {
         assert_eq!(bias.len(), hidden_size);
         assert_eq!(gamma.len(), hidden_size);
         assert_eq!(beta.len(), hidden_size);
-        assert_eq!(r.len(), h.len());
+        assert_eq!(residual.len(), hidden_states.len());
 
-        let mut out: Vec<f32> = Vec::with_capacity(h.len());
-        let dst = &mut out.spare_capacity_mut()[..h.len()];
+        let mut out: Vec<f32> = Vec::with_capacity(hidden_states.len());
+        let dst = &mut out.spare_capacity_mut()[..hidden_states.len()];
         let task = *LN_ROWS_PER_TASK * hidden_size;
 
-        h.par_chunks(task)
-            .zip(r.par_chunks(task))
+        hidden_states
+            .par_chunks(task)
+            .zip(residual.par_chunks(task))
             .zip(dst.par_chunks_mut(task))
             .for_each(|((h, r), o)| {
                 let o = unsafe {
@@ -297,7 +298,7 @@ impl MyOps for Flex {
                 }
             });
         unsafe {
-            out.set_len(h.len());
+            out.set_len(hidden_states.len());
         }
         let data = TensorData::new(out, [batch_size, seq_len, hidden_size]);
         FloatTensor::<Flex>::from_data(data)
