@@ -1,5 +1,3 @@
-use std::sync::LazyLock;
-
 use burn::{
     Tensor,
     backend::{
@@ -32,14 +30,6 @@ pub trait MyOps: Backend {
         heads: usize,
     ) -> FloatTensor<Self>;
 }
-
-/// Rows handled by one rayon task in the fused layer norm (test knob, default 1).
-static LN_ROWS_PER_TASK: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("LN_ROWS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1)
-});
 
 /// Pointer to the output buffer that rayon tasks can share.
 ///
@@ -103,6 +93,7 @@ fn gelu_scalar(x: f32) -> f32 {
     0.5 * x * (1.0 + erf)
 }
 
+/// One row of gelu(hidden_states + bias)
 #[with_simd]
 fn bias_gelu_row<S: Simd>(row: &[f32], bias: &[f32], out: &mut [f32]) {
     // AVX2 has 8 lanes (256-bit SIMD)
@@ -123,10 +114,8 @@ fn bias_gelu_row<S: Simd>(row: &[f32], bias: &[f32], out: &mut [f32]) {
     }
 }
 
-/// One row of `layer_norm(h + bias + residual) * gamma + beta`.
-/// Same three passes and same operation order as burn's own layer norm,
-/// with `x = h + bias + residual` rebuilt in each pass instead of being
-/// written to memory in between.
+/// One row of layer_norm(hidden_states + bias + residual) * gamma + beta
+/// each slice is hidden_size long
 #[with_simd]
 fn bias_residual_ln_row<S: Simd>(
     hidden_states: &[f32],
@@ -137,9 +126,12 @@ fn bias_residual_ln_row<S: Simd>(
     epsilon: f32,
     out: &mut [f32],
 ) {
+    // Helper to calculate sum at every pass.
     #[inline(always)]
-    fn x<S: Simd>(h: &[f32], b: &[f32], r: &[f32]) -> Vector<S, f32> {
-        Vector::<S, f32>::load(h) + Vector::<S, f32>::load(b) + Vector::<S, f32>::load(r)
+    fn lane_sum<S: Simd>(hidden_states: &[f32], bias: &[f32], residual: &[f32]) -> Vector<S, f32> {
+        Vector::<S, f32>::load(hidden_states)
+            + Vector::<S, f32>::load(bias)
+            + Vector::<S, f32>::load(residual)
     }
 
     let lanes = f32::lanes::<S>();
@@ -148,41 +140,55 @@ fn bias_residual_ln_row<S: Simd>(
 
     // Pass 1: mean of x
     let mut acc = 0.0f32.splat::<S>();
+
+    // For 8 lanes (avx2), acc[0] will have x[0] + x[8] + x[16] + ...
+    // where x[i] is hidden_states[i] + bias[i] + residual[i]
+    // and we will have total of 8 values in acc
     for i in (0..done).step_by(lanes) {
-        acc += x::<S>(
+        acc += lane_sum::<S>(
             &hidden_states[i..i + lanes],
             &bias[i..i + lanes],
             &residual[i..i + lanes],
         );
     }
+    // Sum all the results to get total including the leftovers if any
     let mut sum = acc.reduce_add();
     for i in done..hidden_states.len() {
         sum += hidden_states[i] + bias[i] + residual[i];
     }
+
+    // final mean
     let mean = sum / n;
+
+    // copy scalar mean into all 8 lanes
     let mean_v = mean.splat::<S>();
 
     // Pass 2: variance around the mean
     let mut acc = 0.0f32.splat::<S>();
+    // here, acc[0] will have (x0 - mean)^2 + (x8 - mean)^2 + ...
     for i in (0..done).step_by(lanes) {
-        let d = x::<S>(
+        let d = lane_sum::<S>(
             &hidden_states[i..i + lanes],
             &bias[i..i + lanes],
             &residual[i..i + lanes],
         ) - mean_v;
         acc = d.mul_add(d, acc);
     }
-    let mut sumsq = acc.reduce_add();
+
+    // add everything to create numerator of variance handling any leftovers
+    let mut summed_squares = acc.reduce_add();
     for i in done..hidden_states.len() {
         let d = hidden_states[i] + bias[i] + residual[i] - mean;
-        sumsq += d * d;
+        summed_squares += d * d;
     }
-    let inv_std = 1.0 / (sumsq / n + epsilon).sqrt();
+
+    // Create 1 / sqrt(var + eps) directly
+    let inv_std = 1.0 / (summed_squares / n + epsilon).sqrt();
     let inv_std_v = inv_std.splat::<S>();
 
     // Pass 3: (x - mean) * inv_std * gamma + beta
     for i in (0..done).step_by(lanes) {
-        let v = x::<S>(
+        let v = lane_sum::<S>(
             &hidden_states[i..i + lanes],
             &bias[i..i + lanes],
             &residual[i..i + lanes],
@@ -209,11 +215,11 @@ impl MyOps for Flex {
         let [batch_size, seq_len, intermediate_size] = hidden_states.layout().shape().dims();
         let hidden_states = hidden_states
             .as_slice::<f32>()
-            .expect("double: expected an f32 tensor");
+            .expect("fused_bias_gelu: expected an f32 tensor");
         let bias = bias.to_contiguous();
         let bias = bias
             .as_slice::<f32>()
-            .expect("double: expected an f32 tensor");
+            .expect("fused_bias_gelu: expected an f32 tensor");
 
         assert_eq!(bias.len(), intermediate_size);
         // Avoid RAM write of 0s
@@ -252,6 +258,7 @@ impl MyOps for Flex {
         // bias, gamma, beta: (hidden_size)
         let hidden_states = hidden_states.to_contiguous();
         let [batch_size, seq_len, hidden_size] = hidden_states.layout().shape().dims();
+
         let hidden_states = hidden_states
             .as_slice::<f32>()
             .expect("fused layer norm: expected an f32 tensor");
@@ -279,23 +286,16 @@ impl MyOps for Flex {
 
         let mut out: Vec<f32> = Vec::with_capacity(hidden_states.len());
         let dst = &mut out.spare_capacity_mut()[..hidden_states.len()];
-        let task = *LN_ROWS_PER_TASK * hidden_size;
 
         hidden_states
-            .par_chunks(task)
-            .zip(residual.par_chunks(task))
-            .zip(dst.par_chunks_mut(task))
+            .par_chunks(hidden_size)
+            .zip(residual.par_chunks(hidden_size))
+            .zip(dst.par_chunks_mut(hidden_size))
             .for_each(|((h, r), o)| {
                 let o = unsafe {
                     std::slice::from_raw_parts_mut(o.as_mut_ptr().cast::<f32>(), o.len())
                 };
-                for ((h, r), o) in h
-                    .chunks(hidden_size)
-                    .zip(r.chunks(hidden_size))
-                    .zip(o.chunks_mut(hidden_size))
-                {
-                    bias_residual_ln_row(h, bias, r, gamma, beta, epsilon as f32, o);
-                }
+                bias_residual_ln_row(h, bias, r, gamma, beta, epsilon as f32, o);
             });
         unsafe {
             out.set_len(hidden_states.len());
@@ -316,8 +316,10 @@ impl MyOps for Flex {
         // mask: (batch_size, 1, 1, seq_len), true where the token is padding
         let qkv = qkv.to_contiguous();
         let [batch_size, seq_len, three_hidden] = qkv.layout().shape().dims();
+
         let hidden_size = three_hidden / 3;
         let head_dim = hidden_size / heads;
+
         let qkv = qkv
             .as_slice::<f32>()
             .expect("fused attention: expected an f32 tensor");
@@ -330,6 +332,7 @@ impl MyOps for Flex {
         assert_eq!((mask_batch, a, b, mask_len), (batch_size, 1, 1, seq_len));
         let mask = mask.bytes();
         assert_eq!(mask.len(), batch_size * seq_len);
+
         // 1.0 for real tokens, 0.0 for padding and for the padding of each row to `stride`
         let stride = seq_len.div_ceil(PAD) * PAD;
         let mut keep = vec![0.0f32; batch_size * stride];
