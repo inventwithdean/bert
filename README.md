@@ -6,7 +6,7 @@
 #### Custom SIMD via macerator and multicore processing via rayon
 
 Here is the comparison of request latencies between this repo and `fastembed (0.10.0)`.
-
+Every request is around 30 query-doc pairs.
 ![](./images/latency_per_request_comparison.png)
 **Check [fastembed_bench.py](./python/fastembed_bench.py)**
 
