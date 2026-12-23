@@ -27,7 +27,7 @@ Here is the comparison of request latencies between this repo and `fastembed (0.
 
 The model expects weights in a `weights/` directory at the project root. Download from here: [cross-encoder/ms-marco-MiniLM-L6-v2](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/tree/main)
 <br>
-You need the following files from your desired cross-encoder model:
+You need the following files:
 
 * `weights/config.json`
 * `weights/tokenizer.json`
@@ -46,7 +46,7 @@ cargo run --release --bin bert
 The project includes a benchmarking suite (`bench.rs`) to evaluate throughput, per-request latency, and per-document latency. It implements length-sorting within batches to minimize padding waste.
 
 ```
-cargo run --release --bin bench -- --batch 16
+cargo run --release --bin bench -- --limit 1000 --batch 16
 ```
 
 ### Benchmark Arguments
