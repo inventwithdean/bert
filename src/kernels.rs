@@ -626,7 +626,7 @@ fn attention_head<S: Simd>(
 
 // Replaces one padded row of scores with exp(score - max) for the real
 // tokens and 0 everywhere else
-// returns 1 / sum
+// returns 1 / sum, so we can do full softmax later
 #[inline(always)]
 fn softmax_row<S: Simd>(scores: &mut [f32], keep: &[f32]) -> f32 {
     let lanes = f32::lanes::<S>();
@@ -727,13 +727,18 @@ fn attention_rows<S: Simd, const R: usize, const NV: usize>(
     }
 
     // out[r, head] = (sum over t of scores[r, t] * v_t) / sum
+    // Runs for 0, 1, 2 and 3
     for i in 0..NV {
+        // 0, 8, 16 and 24
         let d = i * lanes;
+        // array of 4 vectors each with 8 floats
         let mut acc = std::array::from_fn::<Vector<S, f32>, R, _>(|_| 0.0f32.splat::<S>());
-        for (t, v_row) in v.chunks_exact(head_dim).enumerate() {
+        // Runs for 0, 1, ..., seq_len - 1 passing 32 floats as v_row each iteration
+        for (token, v_row) in v.chunks_exact(head_dim).enumerate() {
+            // load 8 floats
             let vv = Vector::<S, f32>::load(&v_row[d..]);
             for r in 0..R {
-                acc[r] = scores[r * stride + t].splat::<S>().mul_add(vv, acc[r]);
+                acc[r] = scores[r * stride + token].splat::<S>().mul_add(vv, acc[r]);
             }
         }
         for r in 0..R {
