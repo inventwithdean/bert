@@ -31,25 +31,23 @@ pub trait MyOps: Backend {
     ) -> FloatTensor<Self>;
 }
 
-/// Pointer to the output buffer that rayon tasks can share.
-///
-/// SAFETY: every task writes the rows of a different batch item, so the
-/// written ranges never overlap.
+// Pointer to the output buffer that rayon tasks can share
+// every task writes the columns of its own head, in every
+// token row of its batch item, so no two tasks ever write to the same float
 struct OutPtr(std::ptr::NonNull<std::mem::MaybeUninit<f32>>);
 unsafe impl Send for OutPtr {}
 unsafe impl Sync for OutPtr {}
 
 impl OutPtr {
-    /// Pointer to the float at `offset`.
-    ///
-    /// SAFETY: the caller must keep the buffer alive and stay inside it.
+    // Pointer to the float at offset
+    // the caller must keep the buffer alive and stay inside it
     unsafe fn at(&self, offset: usize) -> *mut f32 {
-        // SAFETY: the caller guarantees `offset` is inside the buffer.
+        // the caller guarantees offset is inside the buffer
         unsafe { self.0.as_ptr().add(offset).cast() }
     }
 }
 
-/// Coefficients of the erf polynomial, highest power of v first
+// Coefficients of the erf polynomial, highest power of v first
 const ERF_COEFFS: [f32; 14] = [
     -0.00014655481,
     0.0004249422,
@@ -67,7 +65,7 @@ const ERF_COEFFS: [f32; 14] = [
     0.4413344,
 ];
 
-/// SIMD gelu
+// SIMD gelu
 #[inline(always)]
 fn gelu<S: Simd>(x: Vector<S, f32>) -> Vector<S, f32> {
     let z = x * 0.70710678f32.splat::<S>();
@@ -81,7 +79,7 @@ fn gelu<S: Simd>(x: Vector<S, f32>) -> Vector<S, f32> {
     x * (erf + 1.0f32.splat::<S>()) * 0.5f32.splat::<S>()
 }
 
-/// gelu for plain numbers, used for leftover elements
+// gelu for plain numbers, used for leftover elements
 fn gelu_scalar(x: f32) -> f32 {
     let z = (x * std::f32::consts::FRAC_1_SQRT_2).clamp(-3.2, 3.2);
     let v = z * z * 0.1953125 - 1.0;
@@ -93,7 +91,7 @@ fn gelu_scalar(x: f32) -> f32 {
     0.5 * x * (1.0 + erf)
 }
 
-/// One row of gelu(hidden_states + bias)
+// One row of gelu(hidden_states + bias)
 #[with_simd]
 fn bias_gelu_row<S: Simd>(row: &[f32], bias: &[f32], out: &mut [f32]) {
     // AVX2 has 8 lanes (256-bit SIMD)
@@ -106,16 +104,16 @@ fn bias_gelu_row<S: Simd>(row: &[f32], bias: &[f32], out: &mut [f32]) {
         let x = Vector::<S, f32>::load(r) + Vector::<S, f32>::load(b);
         gelu(x).store(o);
     }
-    // If row had 100 elements, then done would be 4, assuming 8 lanes.
-    // to handle the 4 leftover elements
+    // If row had 100 elements, then done would be 96, assuming 8 lanes.
+    // to handle the 4 leftover elements (indices 96, 97, 98, 99)
     let done = row.len() / lanes * lanes;
     for i in done..row.len() {
         out[i] = gelu_scalar(row[i] + bias[i]);
     }
 }
 
-/// One row of layer_norm(hidden_states + bias + residual) * gamma + beta
-/// each slice is hidden_size long
+// One row of layer_norm(hidden_states + bias + residual) * gamma + beta
+// each slice is hidden_size long
 #[with_simd]
 fn bias_residual_ln_row<S: Simd>(
     hidden_states: &[f32],
@@ -327,15 +325,24 @@ impl MyOps for Flex {
         let bias = bias
             .as_slice::<f32>()
             .expect("fused attention: expected an f32 tensor");
+
         let mask = mask.to_contiguous();
         let [mask_batch, a, b, mask_len] = mask.layout().shape().dims();
         assert_eq!((mask_batch, a, b, mask_len), (batch_size, 1, 1, seq_len));
+        // 0 at tokens to attend, 1 at tokens to pad
         let mask = mask.bytes();
         assert_eq!(mask.len(), batch_size * seq_len);
 
         // 1.0 for real tokens, 0.0 for padding and for the padding of each row to `stride`
+        // PAD = 16,
+        // so stride will be 32 if seq_len is 17 or 31,
+        // and 16 for seq_len of 5 or 16
         let stride = seq_len.div_ceil(PAD) * PAD;
+        // keep will be 1.0 where we have token to attend, 0.0 elsewhere
         let mut keep = vec![0.0f32; batch_size * stride];
+        // inner zip will only work until seq_len, and will drop everything else, which is okay
+        // since we only care about setting values to 1.0, where we have valid tokens to attend,
+        // other values are already initialized to 0.0
         for (row, tokens) in keep.chunks_mut(stride).zip(mask.chunks(seq_len)) {
             for (k, &byte) in row.iter_mut().zip(tokens) {
                 *k = if byte == 0 { 1.0 } else { 0.0 };
@@ -344,6 +351,7 @@ impl MyOps for Flex {
 
         assert_eq!(bias.len(), three_hidden);
 
+        // attention's output: (batch_size, seq_len, hidden_size)
         let out_len = qkv.len() / 3;
         let mut out: Vec<f32> = Vec::with_capacity(out_len);
         let dst = OutPtr(
@@ -353,18 +361,33 @@ impl MyOps for Flex {
         let out_rows = seq_len * hidden_size;
         let scale = (1.0 / (head_dim as f64).sqrt()) as f32;
 
-        // One task per (batch item, head), the scratch buffers are reused by each thread
+        // One task per (batch item, head), the scratch buffers are reused by each rayon job
+        // Tasks are split by batch item and head, because those are independent
+        // But tokens are not, as ever query row needs the key and value of every token
+        // so all seq_len tokens of one head stay inside one task
         (0..batch_size * heads)
             .into_par_iter()
             .for_each_init(Scratch::new, |scratch, index| {
+                // tasks are like
+                // batch 0, head 0
+                // batch 0, head 1
+                // ...
+                // batch 0, head 11 (total 12 heads)
+                // batch 1, head 0
+                // ...
+                // batch 15, head 11 (assuming batch_size of 16)
                 let batch = index / heads;
                 let head = index % heads;
+                // First resize allocates the memory, and then its reused.
                 scratch.resize(seq_len, stride, head_dim);
                 let Scratch { k, v, scores } = scratch;
+                // (seq_len, three_hidden)
                 let item =
                     &qkv[batch * seq_len * three_hidden..(batch + 1) * seq_len * three_hidden];
+                // (seq_len, hidden_size)
                 let o =
                     unsafe { std::slice::from_raw_parts_mut(dst.at(batch * out_rows), out_rows) };
+
                 attention_head(
                     item,
                     k,
@@ -426,15 +449,11 @@ pub fn fused_qkv_attention(
     ))
 }
 
-/// `e^x` for a vector, with the same method as burn's own vectorised exp
-/// (burn-flex, `src/simd/portable.rs`): split `x` into a whole number `n` of
-/// `ln 2`s and a small remainder `r`, take a short polynomial for `e^r`,
-/// and multiply by `2^n` built from the exponent bits.
 #[inline(always)]
 fn exp_vec<S: Simd>(x: Vector<S, f32>) -> Vector<S, f32> {
     // Clamped at -87: exp(-87) is the smallest normal f32. Lower inputs would
     // produce denormals, which the CPU handles very slowly, and their weights
-    // are far too small to change a normalised result.
+    // are far too small to change a normalised result
     let x = x.max((-87.0f32).splat::<S>()).min(89.0f32.splat::<S>());
     let n = (x * std::f32::consts::LOG2_E.splat::<S>()).round_to_int_unchecked();
     let nf = n.to_float();
@@ -458,23 +477,22 @@ fn exp_vec<S: Simd>(x: Vector<S, f32>) -> Vector<S, f32> {
     y * s1 * s2
 }
 
-/// Per-thread scratch space for the attention kernel.
-///
-/// The kernel handles `ROWS` query rows at a time, so that several
-/// independent multiply-adds are in flight on every clock.
+// The kernel handles ROWS query rows at a time, so that several
+// independent multiply-adds are in flight on every clock
 const ROWS: usize = 4;
 
-/// Rows of `scores` and `keep` are padded to a multiple of this, so the
-/// softmax only ever works on whole vectors. The padding holds `-inf` scores
-/// and a `keep` of 0, which contribute nothing.
+// Rows of scores and keep are padded to a multiple of this, so the
+// softmax only ever works on whole vectors. The padding holds -inf scores
+// and a keep of 0, which contribute nothing
 const PAD: usize = 16;
 
+// Per-thread scratch space for the attention kernel
 struct Scratch {
-    /// Keys of one head with the bias added: `[seq_len, head_dim]`
+    // Keys of one head with the bias added: [seq_len, head_dim]
     k: Vec<f32>,
-    /// Values of one head with the bias added: `[seq_len, head_dim]`
+    // Values of one head with the bias added: [seq_len, head_dim]
     v: Vec<f32>,
-    /// Attention weights of `ROWS` rows: `[ROWS, stride]`
+    // Attention weights of ROWS rows: [ROWS, stride]
     scores: Vec<f32>,
 }
 
@@ -487,7 +505,7 @@ impl Scratch {
         }
     }
 
-    /// Sizes the buffers for `seq_len` tokens; `stride` is `seq_len` rounded up to `PAD`.
+    // Sizes the buffers for seq_len tokens; stride is seq_len rounded up to PAD.
     fn resize(&mut self, seq_len: usize, stride: usize, head_dim: usize) {
         self.k.resize(seq_len * head_dim, 0.0);
         self.v.resize(seq_len * head_dim, 0.0);
@@ -498,67 +516,69 @@ impl Scratch {
     }
 }
 
-/// Attention for one head of one batch item, reading q, k and v straight
-/// from the fused matmul output.
-///
-/// `qkv` is one batch item, laid out as `[seq_len, 3 * hidden_size]`: token
-/// `t` keeps its query at `t * 3 * hidden_size + head * head_dim`, its key
-/// `hidden_size` later and its value `2 * hidden_size` later. `keep` says
-/// which tokens are real (1.0) or padding (0.0), padded to `stride`.
-/// `k`, `v` and `scores` are scratch buffers. `out` is one batch item,
-/// `[seq_len, hidden_size]`.
-#[allow(clippy::too_many_arguments)]
+// Attention for one head of one batch item
 #[with_simd]
 fn attention_head<S: Simd>(
-    qkv: &[f32],
-    k: &mut [f32],
-    v: &mut [f32],
-    bias: &[f32],
-    keep: &[f32],
+    qkv: &[f32],   // (seq_len, 3 * hidden_size)
+    k: &mut [f32], // (seq_len, head_dim)
+    v: &mut [f32], // (seq_len, head_dim)
+    bias: &[f32],  // (3 * hidden_size)
+    keep: &[f32],  // (stride) 1.0 for real tokens, 0.0 for padding
     hidden_size: usize,
     head_dim: usize,
-    head: usize,
-    scale: f32,
-    scores: &mut [f32],
-    out: &mut [f32],
+    head: usize,        // index of head (0-11 for 12 heads)
+    scale: f32,         // 1 / sqrt(head_dim)
+    scores: &mut [f32], // (ROWS, stride)
+    out: &mut [f32],    // (seq_len, hidden_size), only this head's columns are written
 ) {
+    // Let's assume avx2, so 8 lanes
     let lanes = f32::lanes::<S>();
+    // 4 for head_dim = 32 (hidden_size=384, num_heads=12)
     let per_vec = head_dim / lanes;
+    // 1152
     let row = 3 * hidden_size;
     let seq_len = k.len() / head_dim;
     let stride = keep.len();
+    // qkv is structured as
+    // [q_head0, q_head1, ... q_head11, k_head0, k_head1, ...k_head11, v_head0, v_head1, ...v_head11]
     let q_off = head * head_dim;
     let k_off = hidden_size + q_off;
     let v_off = 2 * hidden_size + q_off;
 
     // Keys and values of this head with the bias added, once per head
-    for (t, (kr, vr)) in k
+    // runs for 0, 1, ... seq_len - 1
+    for (token, (kr, vr)) in k
         .chunks_exact_mut(head_dim)
         .zip(v.chunks_exact_mut(head_dim))
         .enumerate()
     {
-        let t_row = &qkv[t * row..];
+        // start of current token, 0th token starts at 0, 1st starts at 1152
+        let token_row = &qkv[token * row..];
+
+        // Runs for 0, 1, 2 and 3
         for i in 0..per_vec {
+            // d would be 0, 8, 16, 24 handling all the 32 numbers in 4 iterations
             let d = i * lanes;
-            (Vector::<S, f32>::load(&t_row[k_off + d..])
+            (Vector::<S, f32>::load(&token_row[k_off + d..])
                 + Vector::<S, f32>::load(&bias[k_off + d..]))
             .store(&mut kr[d..]);
-            (Vector::<S, f32>::load(&t_row[v_off + d..])
+            (Vector::<S, f32>::load(&token_row[v_off + d..])
                 + Vector::<S, f32>::load(&bias[v_off + d..]))
             .store(&mut vr[d..]);
         }
     }
 
+    // Now k and v hold actual keys and values with bias added
     let mut s = 0;
     while s < seq_len {
         let rows = if s + ROWS <= seq_len { ROWS } else { 1 };
+        // qkv from the block's first token row to the end of the batch item
         let qkv_rows = &qkv[s * row..];
         let out_rows = &mut out[s * hidden_size..(s + rows) * hidden_size];
         let scores = &mut scores[..rows * stride];
 
-        // The queries are held in registers, which needs the width of a head
-        // at compile time. A head is 2, 4, 8 or 16 vectors wide on the usual
-        // SIMD widths, and 32 without SIMD.
+        // The queries are held in registers which need the width of a head at compile time
+        // A head is 2, 4, 8 or 16 vectors wide on the usual SIMD widths and 32 without SIMD
         macro_rules! block {
             ($r:expr, $nv:literal) => {
                 attention_rows::<S, $r, $nv>(
@@ -576,6 +596,7 @@ fn attention_head<S: Simd>(
                 )
             };
         }
+
         if rows == ROWS {
             match per_vec {
                 2 => block!(ROWS, 2),
@@ -603,8 +624,9 @@ fn attention_head<S: Simd>(
     }
 }
 
-/// Replaces one padded row of scores with `exp(score - max)` for the real
-/// tokens and 0 everywhere else. Returns `1 / sum`.
+// Replaces one padded row of scores with exp(score - max) for the real
+// tokens and 0 everywhere else
+// returns 1 / sum
 #[inline(always)]
 fn softmax_row<S: Simd>(scores: &mut [f32], keep: &[f32]) -> f32 {
     let lanes = f32::lanes::<S>();
@@ -612,7 +634,8 @@ fn softmax_row<S: Simd>(scores: &mut [f32], keep: &[f32]) -> f32 {
     for c in (0..scores.len()).step_by(lanes) {
         max = max.max(Vector::<S, f32>::load(&scores[c..]).reduce_max());
     }
-    // A row with no real token would give NaN; give it zeros instead.
+    // A row with no real token would give NaN
+    // give it zeros instead
     if max == f32::NEG_INFINITY {
         scores.fill(0.0);
         return 1.0;
@@ -629,61 +652,69 @@ fn softmax_row<S: Simd>(scores: &mut [f32], keep: &[f32]) -> f32 {
     1.0 / acc.reduce_add()
 }
 
-/// Attention for `R` consecutive query rows of one head.
-///
-/// `qkv` starts at the first of the rows and `out` holds the matching `R`
-/// output rows. `k` and `v` are this head's keys and values with the bias
-/// added, `NV` vectors wide. `scores` (`[R, stride]`, padding set to `-inf`)
-/// is scratch. The queries are loaded once and stay in registers.
-#[allow(clippy::too_many_arguments)]
+// Attention for R consecutive query rows of one head
+// Here, it calculates attention for 4 tokens or 1 in case of leftovers
 #[inline(always)]
 fn attention_rows<S: Simd, const R: usize, const NV: usize>(
-    qkv: &[f32],
-    k: &[f32],
-    v: &[f32],
-    bias: &[f32],
-    keep: &[f32],
+    qkv: &[f32],  // from the block's first token row to the end of the batch item
+    k: &[f32],    // (seq_len, head_dim)
+    v: &[f32],    // (seq_len, head_dim)
+    bias: &[f32], // (3 * hidden_size)
+    keep: &[f32], // (stride)
     hidden_size: usize,
     head_dim: usize,
-    head: usize,
+    head: usize, // head index
     scale: f32,
-    scores: &mut [f32],
-    out: &mut [f32],
+    scores: &mut [f32], // (R * stride), where stride is seq_len rounded up to a multiple of 16
+    out: &mut [f32],    // (R * hidden_size)
 ) {
+    // for avx2, it's 8
     let lanes = f32::lanes::<S>();
+    // 1152 for hidden_size of 384
     let row = 3 * hidden_size;
     let stride = keep.len();
+
     let q_off = head * head_dim;
 
     // Queries of these rows with the bias added
     let q: [[Vector<S, f32>; NV]; R] = std::array::from_fn(|r| {
+        // Runs for 0, 1, 2 and 3 for R = 4
+        // Get the starting point of target token's qkv
         let s_row = &qkv[r * row..];
         std::array::from_fn(|i| {
+            // Runs for 0, 1, 2 and 3 for NV = 4
+            // d would be 0, 8, 16 and 24 covering every float of the head
             let d = i * lanes;
             Vector::<S, f32>::load(&s_row[q_off + d..]) + Vector::<S, f32>::load(&bias[q_off + d..])
         })
     });
 
-    // scores[r, t] = q_r . k_t * scale, or -inf for padding
-    for (t, k_row) in k.chunks_exact(head_dim).enumerate() {
+    // scores[r, t] = q_r dot k_t * scale or -inf for padding
+    // Runs for 0, 1, ..., seq_len - 1 (all the tokens) giving 32 floats as k_row (head_dim = 32)
+    for (token, k_row) in k.chunks_exact(head_dim).enumerate() {
         let mut acc = std::array::from_fn::<Vector<S, f32>, R, _>(|_| 0.0f32.splat::<S>());
+        // Runs for 0, 1, 2 and 3 giving 8 floats per iteration
         for (kv, i) in k_row.chunks_exact(lanes).zip(0..NV) {
             let kv = Vector::<S, f32>::load(kv);
+            // Calculates dot product of all the R queries with this key
             for r in 0..R {
                 acc[r] = q[r][i].mul_add(kv, acc[r]);
             }
         }
         for r in 0..R {
-            scores[r * stride + t] = if keep[t] == 0.0 {
+            scores[r * stride + token] = if keep[token] == 0.0 {
                 f32::NEG_INFINITY
             } else {
+                // dot product is reduced to actual float values and multiplied with scale
                 acc[r].reduce_add() * scale
             };
         }
     }
+    // Now every float upto seq_len in scores contain the attention score according to all the tokens
 
-    // The padding at the end of each row must stay out of the softmax, even
-    // after an earlier block left values there.
+    // score loop handled everything upto seq_len
+    // so filling the scores in columns seq_len..stride with negative infinity
+    // as we earlier padded the whole thing to multiple of 16 for efficiency purposes (so we don't have to handle leftovers)
     let seq_len = k.len() / head_dim;
     for r in 0..R {
         scores[r * stride + seq_len..(r + 1) * stride].fill(f32::NEG_INFINITY);
